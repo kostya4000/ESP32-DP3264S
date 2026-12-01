@@ -228,7 +228,7 @@ void ESP32_DP3264S::show() {
     }
 
     // Строчный суффикс: 64 прохода x 16 строк, OE 4/12 DCLK, слот 64 DCLK.
-    for (uint16_t pass = 0; pass < 64; pass++) {
+    for (uint16_t pass = 0; pass < 32; pass++) {
         for (uint8_t r = 0; r < 16; r++) {
             setMux(r);
             SET(M_OE);
