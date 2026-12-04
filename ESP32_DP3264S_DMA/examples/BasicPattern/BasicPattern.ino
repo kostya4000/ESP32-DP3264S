@@ -11,6 +11,10 @@ void setup() {
         for (;;) delay(1000);
     }
     Serial.printf("DP3264S_DMA ready, PCLK=%u Hz\n", panel.pclkHz());
+
+    // Optional: the DMA path is hardware-timed and can look brighter than a
+    // CPU bit-banged driver. Lower this to match, e.g. panel.setBrightness(200).
+    // panel.setBrightness(200);
 }
 
 void loop() {

@@ -78,16 +78,36 @@ void DP3264S_DMA::flushSlot(const void *p, size_t bytes) {
                     ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 }
 
+static inline uint16_t scale565(uint16_t c, uint8_t level) {
+    uint32_t r = (c >> 11) & 0x1F;
+    uint32_t g = (c >> 5) & 0x3F;
+    uint32_t b = c & 0x1F;
+    r = (r * level + 127) / 255;
+    g = (g * level + 127) / 255;
+    b = (b * level + 127) / 255;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
 void DP3264S_DMA::show() {
     _frameMtx.lock();
-    memcpy(_frame, _user, sizeof(_frame));
+    if (_brightness >= 255) {
+        memcpy(_frame, _user, sizeof(_frame));
+    } else {
+        for (size_t i = 0; i < (size_t)WIDTH * HEIGHT; ++i)
+            _frame[i] = scale565(_user[i], _brightness);
+    }
     _frameMtx.unlock();
 }
 
 void DP3264S_DMA::show(const uint16_t *frame) {
     if (!frame) return;
     _frameMtx.lock();
-    memcpy(_frame, frame, sizeof(_frame));
+    if (_brightness >= 255) {
+        memcpy(_frame, frame, sizeof(_frame));
+    } else {
+        for (size_t i = 0; i < (size_t)WIDTH * HEIGHT; ++i)
+            _frame[i] = scale565(frame[i], _brightness);
+    }
     _frameMtx.unlock();
 }
 

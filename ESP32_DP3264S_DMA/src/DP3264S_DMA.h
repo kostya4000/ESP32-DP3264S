@@ -46,6 +46,12 @@ public:
     // Copy an external 128*64 RGB565 frame and publish it.
     void show(const uint16_t *frame);
 
+    // Optional global brightness scale (0..255, default 255 = unchanged).
+    // The DMA path is hardware-timed and can look brighter than a CPU
+    // bit-banged driver; use this to match the desired level.
+    void setBrightness(uint8_t level) { _brightness = level; }
+    uint8_t brightness() const { return _brightness; }
+
     // Measured panel update rate, frames per second.
     float fps() const { return _fps; }
 
@@ -79,6 +85,7 @@ private:
 
     bool _ready = false;
     int _core = 0;
+    uint8_t _brightness = 255;
     volatile uint32_t _sent = 0;
     volatile float _fps = 0.0f;
     uint32_t _fpsT = 0;
