@@ -1,0 +1,25 @@
+{
+  "name": "ESP32_DP3264S_DMA",
+  "version": "0.1.0",
+  "description": "LCD_CAM/GDMA DMA driver for 128x64 DP3264S S-PWM LED panels on ESP32-S3 with PSRAM.",
+  "keywords": [
+    "led",
+    "matrix",
+    "hub75",
+    "dp3264s",
+    "dma",
+    "esp32-s3",
+    "lcd_cam",
+    "gdma"
+  ],
+  "authors": [
+    {
+      "name": "kostya4000"
+    }
+  ],
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "srcDir": "src"
+  }
+}
