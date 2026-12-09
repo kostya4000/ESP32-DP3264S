@@ -126,3 +126,14 @@ ESP32-S3 быстрее STM32, поэтому при артефактах:
 
 Что пробовали для снижения мерцания (LCD_CAM/DMA, dedicated GPIO, mode 2)
 и почему это не вошло в драйвер — см. [`docs/SPEEDUP-NOTES.md`](docs/SPEEDUP-NOTES.md).
+
+## Драйверы по папкам
+
+- **`bit-bang/`** — классический bit-bang драйвер панели DP3264S 128×64
+  (HUB75, 1/16 scan), файлы `ESP32_DP3264S.*`.
+- **`dma/`** — драйвер панели FM6373 128×64 (1/64 scan, TC7559KB) на
+  LCD_CAM + GDMA: `gdma_lcd_parallel16.*`, пример `FM6373_DMA.ino`,
+  адаптер для FireLamp `display_fm6373.hpp` и bit-bang fallback
+  `display_fm6373_bb.hpp`.
+
+Папки `src/` и `ESP32_DP3264S_DMA/` оставлены для совместимости с Arduino-библиотекой.
