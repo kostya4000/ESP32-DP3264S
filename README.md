@@ -129,11 +129,12 @@ ESP32-S3 быстрее STM32, поэтому при артефактах:
 
 ## Драйверы по папкам
 
-- **`bit-bang/`** — классический bit-bang драйвер панели DP3264S 128×64
+- **`bit-bang/`** — классический bit-bang драйвер панели **DP3264S** 128×64
   (HUB75, 1/16 scan), файлы `ESP32_DP3264S.*`.
-- **`dma/`** — драйвер панели FM6373 128×64 (1/64 scan, TC7559KB) на
+- **`FM6373_dma/`** — драйвер панели **FM6373** 128×64 (1/64 scan, TC7559KB) на
   LCD_CAM + GDMA: `gdma_lcd_parallel16.*`, пример `FM6373_DMA.ino`,
-  адаптер для FireLamp `display_fm6373.hpp` и bit-bang fallback
-  `display_fm6373_bb.hpp`.
+  адаптер для FireLamp `display_fm6373.hpp`.
+- **`FM6373_bit-bang/`** — медленный bit-bang fallback для **FM6373**:
+  `display_fm6373_bb.hpp` (адаптер FireLamp).
 
 Папки `src/` и `ESP32_DP3264S_DMA/` оставлены для совместимости с Arduino-библиотекой.

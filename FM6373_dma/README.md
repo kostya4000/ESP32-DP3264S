@@ -11,7 +11,6 @@
 | `gdma_lcd_parallel16.hpp/.cpp` | `FM6373Bus`: LCD_CAM + GDMA, строчный движок с двойным буфером |
 | `FM6373_DMA.ino` | самодостаточный пример: красная рамка 1 px + бегущая строка |
 | `display_fm6373.hpp` | адаптер для FireLamp_JeeUI (LedFB-канвас → панель), driver 7 |
-| `display_fm6373_bb.hpp` | bit-bang fallback (медленный, без DMA) |
 
 ## Подключение
 
