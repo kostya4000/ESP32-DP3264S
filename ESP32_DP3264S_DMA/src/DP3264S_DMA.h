@@ -58,8 +58,8 @@ public:
     uint32_t pclkHz() const { return _bus.pclkHz(); }
 
 private:
-    static constexpr size_t SLOT_WORDS = 280000;   // 2 * 140000 words
-    static constexpr size_t SLOTS = 2;
+    static constexpr size_t SLOT_WORDS = 200000;   // one 197300-word frame
+    static constexpr size_t SLOTS = 3;
 
     static void builderTask(void *arg);
     static void senderTask(void *arg);
@@ -72,6 +72,10 @@ private:
 
     uint16_t _user[WIDTH * HEIGHT] = {};
     uint16_t _frame[WIDTH * HEIGHT] = {};
+    uint16_t _build_a[WIDTH * HEIGHT] = {};
+    uint16_t _build_b[WIDTH * HEIGHT] = {};
+    volatile uint32_t _frame_seq = 0;
+    volatile uint32_t _built_seq = 0;
 
     std::mutex _frameMtx;
     std::mutex _slotMtx;

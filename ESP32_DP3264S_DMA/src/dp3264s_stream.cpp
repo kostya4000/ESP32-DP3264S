@@ -180,9 +180,10 @@ size_t dp3264s_build_stream(const uint16_t *frame, uint16_t *out,
         }
     }
 
-    // ---- row suffix ----
+    // ---- row suffix (blanking). 32 passes is the reference; fewer
+    // passes leave visible vertical stripes, so keep a short blank. ----
     b.sig &= ~RGB_BITS;
-    for (uint16_t pass = 0; pass < 32; ++pass) {
+    for (uint16_t pass = 0; pass < 8; ++pass) {
         for (uint8_t r = 0; r < 16; ++r) {
             b.setMux(r);
             b.sig |= OE_BIT;

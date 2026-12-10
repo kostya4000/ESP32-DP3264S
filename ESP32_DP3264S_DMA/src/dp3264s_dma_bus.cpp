@@ -227,6 +227,57 @@ esp_err_t DP3264S_DMA_Bus::send(const void *data, size_t bytes) {
     return transfer_start();
 }
 
+
+bool IRAM_ATTR DP3264S_DMA_Bus::loop_eof_cb(gdma_channel_handle_t chan,
+                                            gdma_event_data_t *ev, void *ud) {
+    auto *bus = static_cast<DP3264S_DMA_Bus *>(ud);
+    if (bus) bus->_loop_frame = bus->_loop_frame + 1;
+    return false;
+}
+
+esp_err_t DP3264S_DMA_Bus::start_loop(void *slot0, size_t slot_stride_bytes,
+                                      size_t frame_bytes, int slots) {
+    if (!_dma_chan || !_dev || !slot0 || frame_bytes == 0 || slots <= 0)
+        return ESP_ERR_INVALID_ARG;
+
+    const size_t chunks = (frame_bytes + DMA_CHUNK_SIZE - 1) / DMA_CHUNK_SIZE;
+    const size_t total = chunks * (size_t)slots;
+    if (!allocate_descriptors(total)) return ESP_ERR_NO_MEM;
+
+    for (int s = 0; s < slots; ++s) {
+        uint8_t *base = (uint8_t *)slot0 + (size_t)s * slot_stride_bytes;
+        for (size_t c = 0; c < chunks; ++c) {
+            const size_t idx = (size_t)s * chunks + c;
+            const size_t off = c * DMA_CHUNK_SIZE;
+            const size_t len = std::min(DMA_CHUNK_SIZE, frame_bytes - off);
+            _desc[idx].dw0.owner = DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
+            _desc[idx].dw0.suc_eof = (c + 1 == chunks) ? 1 : 0;
+            _desc[idx].dw0.size = _desc[idx].dw0.length = len;
+            _desc[idx].buffer = base + off;
+            _desc[idx].next = &_desc[(idx + 1) % total];
+        }
+    }
+
+    _loop_frame = 0;
+    static gdma_tx_event_callbacks_t tx_cbs = { .on_trans_eof = loop_eof_cb };
+    // The EOF callback is only used to expose frameIndex(); some IDF/channel
+    // combinations reject it (ESP_FAIL). The circular DMA works without it.
+    (void)gdma_register_tx_event_callbacks(_dma_chan, &tx_cbs, this);
+
+    _dev->lcd_user.lcd_start = 0;
+    esp_err_t ret = gdma_reset(_dma_chan);
+    if (ret != ESP_OK) return ret;
+    _dev->lcd_misc.lcd_afifo_reset = 1;
+    _dev->lcd_user.lcd_update = 1;
+    esp_rom_delay_us(2);
+
+    ret = gdma_start(_dma_chan, (intptr_t)&_desc[0]);
+    if (ret != ESP_OK) return ret;
+    esp_rom_delay_us(2);
+    _dev->lcd_user.lcd_start = 1;
+    return ESP_OK;
+}
+
 esp_err_t DP3264S_DMA_Bus::transfer_start() {
     if (!_dma_chan || !_desc || !_dev) return ESP_ERR_INVALID_STATE;
 

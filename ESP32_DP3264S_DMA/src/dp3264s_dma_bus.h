@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <esp_err.h>
+#include <esp_attr.h>
 #include <soc/lcd_cam_struct.h>
 #include <esp_private/gdma.h>
 #include <hal/dma_types.h>
@@ -52,6 +53,14 @@ public:
     // Must be called from a FreeRTOS task (not from an ISR).
     esp_err_t send(const void *data, size_t bytes);
 
+    // Starts a circular descriptor chain over `slots` frame slots and leaves
+    // the LCD_CAM/GDMA running. Each slot must hold `frame_bytes` of stream;
+    // slots are `slot_stride_bytes` apart. Builder must only rewrite a slot
+    // that the DMA has already passed.
+    esp_err_t start_loop(void *slot0, size_t slot_stride_bytes,
+                         size_t frame_bytes, int slots);
+    uint32_t frameIndex() const { return _loop_frame; }
+
     uint32_t pclkHz() const { return _pclk_hz; }
 
 private:
@@ -66,4 +75,7 @@ private:
     uint32_t _desc_alloc = 0;
     uint32_t _pclk_hz = 0;
     uint32_t _last_xfer_us = 0;
+    volatile uint32_t _loop_frame = 0;
+    static bool IRAM_ATTR loop_eof_cb(gdma_channel_handle_t chan,
+                                      gdma_event_data_t *ev, void *ud);
 };

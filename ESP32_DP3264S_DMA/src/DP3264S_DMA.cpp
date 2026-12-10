@@ -34,9 +34,10 @@ bool DP3264S_DMA::begin(const Pins &pins, uint32_t pclk_hz, int core) {
     _fpsT = millis();
     _fpsN = 0;
     _cfg = 0;
-    _state[0] = 0;
-    _state[1] = 0;
-    _words[0] = _words[1] = 0;
+    for (size_t i = 0; i < SLOTS; ++i) {
+        _state[i] = 0;
+        _words[i] = 0;
+    }
     _ready = true;
 
     if (xTaskCreatePinnedToCore(builderTask, "dp3264s_build", 3072, this, 1,
@@ -135,23 +136,29 @@ void DP3264S_DMA::builderTask(void *arg) {
             continue;
         }
 
+        // One frame per transfer. DMA tasks live on core 1, away from
+        // Wi-Fi; this keeps the full frame rate without duplicated frames.
         e->_frameMtx.lock();
-        const size_t n = dp3264s_build_stream(e->_frame, e->slot(idx),
-                                              SLOT_WORDS, e->_cfg);
+        memcpy(e->_build_a, e->_frame, sizeof(e->_frame));
         e->_frameMtx.unlock();
 
-        if (n) flushSlot(e->slot(idx), n * 2);
+        uint16_t *dst = e->slot(idx);
+        const size_t n = dp3264s_build_stream(e->_build_a, dst,
+                                              SLOT_WORDS, e->_cfg);
+        if (n) flushSlot(dst, n * 2);
 
         {
             std::lock_guard<std::mutex> lock(e->_slotMtx);
             e->_words[idx] = n;
             e->_state[idx] = n ? 2 : 0;
         }
+        e->_built_seq = e->_frame_seq;
     }
 }
 
 void DP3264S_DMA::senderTask(void *arg) {
     auto *e = static_cast<DP3264S_DMA *>(arg);
+    int last_idx = -1;          // slot currently kept as "last good frame"
     for (;;) {
         if (!e->_ready) {
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -160,8 +167,10 @@ void DP3264S_DMA::senderTask(void *arg) {
 
         int idx = -1;
         size_t words = 0;
+        bool resend = false;
         {
             std::lock_guard<std::mutex> lock(e->_slotMtx);
+            // Prefer a freshly built frame.
             for (int i = 0; i < (int)SLOTS; ++i) {
                 if (e->_state[i] == 2) {
                     e->_state[i] = 3;
@@ -169,6 +178,13 @@ void DP3264S_DMA::senderTask(void *arg) {
                     words = e->_words[i];
                     break;
                 }
+            }
+            // No new frame ready: keep the panel alive with the last one.
+            if (idx < 0 && last_idx >= 0 && e->_state[last_idx] == 4) {
+                e->_state[last_idx] = 3;
+                idx = last_idx;
+                words = e->_words[last_idx];
+                resend = true;
             }
         }
         if (idx < 0) {
@@ -180,7 +196,10 @@ void DP3264S_DMA::senderTask(void *arg) {
 
         {
             std::lock_guard<std::mutex> lock(e->_slotMtx);
-            e->_state[idx] = 0;
+            if (!resend && last_idx >= 0 && e->_state[last_idx] == 4)
+                e->_state[last_idx] = 0;      // builder may reuse the old one
+            e->_state[idx] = 4;               // keep this frame as last
+            last_idx = idx;
         }
 
         e->_sent = e->_sent + 1;
