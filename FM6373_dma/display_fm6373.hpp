@@ -28,7 +28,6 @@
 #include <LittleFS.h>
 #include <cstdarg>
 #include "gdma_lcd_parallel16.hpp"
-#include "frame_data.h"
 
 class FM6373_DisplayEngine : public DisplayEngine<CRGB> {
 public:
@@ -59,6 +58,10 @@ private:
     static constexpr int CHIPS = 8;
     // Two DMA descriptors per buffer (FM_DMA_MAX = 4092 bytes each).
     static constexpr int ROW_WORDS = 4092;
+
+    // One captured reference frame: 64 rows x 2048 clocks + free-run tail.
+    static constexpr uint32_t UPLOAD_CLOCKS = 64u * 2048u;   // 131072
+    static constexpr uint32_t FRAME_CLOCKS  = 143353u;
 
     // FM6373 register profile: 64S DP32020B (register-config 1).
     static const uint16_t *regR() {
@@ -198,9 +201,27 @@ private:
         send_clocks(8);
     }
 
-    // One clock of the SPWM stream: captured scan skeleton + generated RGB.
+    // Scan timing of the reference frame (LAT/OE/A/C), synthesized instead of
+    // keeping a 287 KB lookup table:
+    //   A  : 2 clocks, rising every 112 clocks (phase 91)
+    //   C  : added on every 64th A pulse (row-register wrap)
+    //   OE : 4 clocks at phase 100
+    //   LAT: every 128 clocks, upload only (free-run latches no data)
+    inline uint16_t scan_bits(uint32_t t) const {
+        const uint32_t ph = t % 112;
+        uint16_t w = 0;
+        if (ph == 91 || ph == 92) {
+            w |= W_A;
+            if ((((t - 91) / 112) & 63) == 63) w |= W_C;
+        }
+        if (ph >= 100 && ph <= 103) w |= W_OE;
+        if (t < UPLOAD_CLOCKS && (t & 127) == 127) w |= W_LAT;
+        return w;
+    }
+
+    // One clock of the SPWM stream: scan timing + generated RGB.
     inline uint16_t gen_word(uint32_t t) const {
-        uint16_t w = (uint16_t)(kFrame[t] & W_SCAN_MASK);
+        uint16_t w = scan_bits(t);
 
         const uint32_t r = t >> 11;              // physical row 0..63
         if (r < H) {
@@ -229,7 +250,7 @@ private:
         auto *e = static_cast<FM6373_DisplayEngine *>(arg);
         const size_t off = e->next_off;
 
-        if (off + ROW_WORDS >= (size_t)FRAME_WORDS) {
+        if (off + ROW_WORDS >= (size_t)FRAME_CLOCKS) {
             // Stream frame boundary: publish the latest snapshot.
             portENTER_CRITICAL(&e->snap_mux);
             if (e->snap_ready && !e->snap_writing) {
@@ -242,10 +263,10 @@ private:
         uint32_t t = (uint32_t)off;
         for (int i = 0; i < ROW_WORDS; ++i) {
             buf[i] = e->gen_word(t);
-            if (++t >= (uint32_t)FRAME_WORDS) t = 0;
+            if (++t >= FRAME_CLOCKS) t = 0;
         }
         e->next_off = off + ROW_WORDS;
-        if (e->next_off >= (size_t)FRAME_WORDS) e->next_off -= (size_t)FRAME_WORDS;
+        if (e->next_off >= (size_t)FRAME_CLOCKS) e->next_off -= (size_t)FRAME_CLOCKS;
     }
 
     void engine_show() override {
