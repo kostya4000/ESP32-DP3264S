@@ -143,13 +143,16 @@
     {
      
       auto  freq     = (_cfg.bus_freq);
-      auto  _div_num = 16; // 10Mhz 
-      if (freq <= 10000000L) {      
-      } else if (freq < 20000000L) {
-            _div_num = 10; // 16Mhz
-      } else {
-            _div_num = 7; // 22Mhz --- likely to have noise without a good connection         
-      }     
+      auto  _div_num = 16; // 10Mhz
+      if (freq > 0) {
+            // PCLK = 160 MHz / div. Honour the requested bus frequency.
+            // FM6373 S-PWM needs ~820 kHz (2-clock row pulses) like the
+            // working Raspberry Pi reference; 10 MHz stretches the image.
+            long d = 160000000L / freq;
+            if (d < 1) d = 1;
+            if (d > 255) d = 255;
+            _div_num = (int)d;
+      }
 	  
 #if defined(S3_LCD_DIV_NUM)      
       _div_num = S3_LCD_DIV_NUM;

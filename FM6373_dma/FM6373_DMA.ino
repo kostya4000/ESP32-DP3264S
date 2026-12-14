@@ -1,29 +1,25 @@
 /*
- * FM6373 / TC7559KB test panel — ESP32-S3
+ * FM6373 / TC7559KB 128x64 1/64 panel — ESP32-S3 DMA driver
  *
- * Panel: P2.5 128x64 (2020) 128x64-2L64S-V1.0
- *   column driver : FM6373 (S-PWM, 16-bit grayscale, 1/64 scan)
- *   row driver    : TC7559KB (595-type serial shift register, 8 x 8 = 64 rows)
- *   input buffer  : 74HC245 (use 74HCT245 between ESP32 and panel for 3.3V -> 5V)
+ * The panel is driven by a captured S-PWM waveform skeleton (LAT / OE / A / B /
+ * C at every clock) while the RGB data bits are generated on the fly from a
+ * 128x64 framebuffer:
  *
- * Wiring (same GPIO as the DP3264S panel, D is not used):
- *   R0 G0 B0  -> GPIO4  GPIO5  GPIO6
- *   R1 G1 B1  -> GPIO7  GPIO8  GPIO9
- *   CLK LAT OE-> GPIO10 GPIO11 GPIO12
- *   A  B  C   -> GPIO13 GPIO14 GPIO15   (TC7559: A=LCK, B=BK, C=DIN)
- *   D         -> not connected
+ *   - 64 physical rows, each 2048 clocks: 16 channels x 8 chips x 16 bits.
+ *   - channel/chip slot p = chip*16 + channel -> left pixel p%64 and right
+ *     pixel p%64+64 (full-height split, layout 1: left on RGB2, right on RGB1).
+ *   - 11-bit grayscale word, MSB first, in the top 11 of the 16 shifted bits.
+ *   - The last 64 bits of each 128-clock channel group stay in the 4-chip
+ *     chains, so chips 4..7 repeat chips 0..3 (as in the reference driver).
  *
- * This is an experimental first-light sketch. It initialises the FM6373 with
- * the "P2.5 / FM6373 / TC7559KB / 1/64" register profile (regtype6) and scans
- * a test image (colour bars + border + moving marker).
- *
- * Only one panel should be connected to the ESP32 at a time.
+ * The scan skeleton makes the row shift register advance every 112 clocks,
+ * with C on the 64-row wrap; this is what the Pi reference produced.
  */
 
 #include <Arduino.h>
-#include <WiFi.h>
-#include <soc/gpio_struct.h>
+#include <string.h>
 #include "gdma_lcd_parallel16.hpp"
+#include "frame_data.h"
 
 // ---------------------------------------------------------------------------
 // Pin map
@@ -37,9 +33,9 @@ static constexpr int PIN_B1  = 9;
 static constexpr int PIN_CLK = 10;
 static constexpr int PIN_LAT = 11;
 static constexpr int PIN_OE  = 12;
-static constexpr int PIN_A   = 13;   // TC7559 LCK
-static constexpr int PIN_B   = 14;   // TC7559 BK
-static constexpr int PIN_C   = 15;   // TC7559 DIN
+static constexpr int PIN_A   = 13;
+static constexpr int PIN_B   = 14;
+static constexpr int PIN_C   = 15;
 
 static constexpr uint32_t M_R0  = 1u << PIN_R0;
 static constexpr uint32_t M_G0  = 1u << PIN_G0;
@@ -55,65 +51,54 @@ static constexpr uint32_t M_B   = 1u << PIN_B;
 static constexpr uint32_t M_C   = 1u << PIN_C;
 
 static constexpr uint32_t RGB_MASK = M_R0 | M_G0 | M_B0 | M_R1 | M_G1 | M_B1;
-
-// OE is active low on this panel: high = blank, low = display.
 static constexpr bool OE_ACTIVE_LOW = true;
 
-static constexpr int PANEL_W = 128;
-static constexpr int PANEL_H = 64;
-
-// Panel geometry
-static constexpr int CHIPS_PER_ROW = 8;       // 128 px / 16 channels
-static constexpr int ROW_CLKS = PANEL_H;
-
-// Data layout: if the left half is dark and the right half works, the panel's
-// two RGB lanes are swapped relative to the SPWM layout-1 convention.
-static constexpr bool SWAP_LANES = true;
-// Chip order inside each lane. Try true if the columns are mirrored in blocks.
-static constexpr bool REVERSE_CHIPS = false;
-
-// Display time per scan row, microseconds. With the data transfer itself
-// taking ~70 us per row, 0 here gives ~200 Hz frame rate.
-static constexpr uint32_t ROW_US = 0;
-
-// OE / GCLK timing: short blank pulse, then a long display-on window.
-static constexpr int OE_PRE_CLKS  = 4;
-static constexpr int OE_ON_CLKS   = 60;
-static constexpr int OE_POST_CLKS = 4;
+static constexpr int CHIPS_PER_ROW = 8;
 
 // ---------------------------------------------------------------------------
-// FM6373 register profile: P2.5 - FM6373 - TC7559KB - 1/64 (regtype6)
-// 47 words per colour channel; one word is re-sent per frame.
+// DMA word bits
+// ---------------------------------------------------------------------------
+enum : uint16_t {
+    W_R0 = 1u << 0, W_G0 = 1u << 1, W_B0 = 1u << 2,
+    W_R1 = 1u << 3, W_G1 = 1u << 4, W_B1 = 1u << 5,
+    W_LAT = 1u << 6, W_OE = 1u << 7,
+    W_A = 1u << 8, W_B = 1u << 9, W_C = 1u << 10,
+};
+// Non-data (scan/timing) part of the template word.
+static constexpr uint16_t W_SCAN_MASK = W_LAT | W_OE | W_A | W_B | W_C;
+
+// ---------------------------------------------------------------------------
+// FM6373 register profile: 64S DP32020B, register-config 1
 // ---------------------------------------------------------------------------
 static const uint16_t REG_R[47] = {
-    0x0000, 0x0100, 0x023f, 0x031f, 0x0402, 0x0508, 0x0602, 0x0716,
-    0x0816, 0x0900, 0x0a00, 0x0b00, 0x0c0b, 0x0d01, 0x0e04, 0x0f3f,
+    0x0000, 0x0100, 0x023f, 0x033f, 0x0402, 0x0508, 0x0602, 0x0710,
+    0x0810, 0x0900, 0x0a00, 0x0b00, 0x0c01, 0x0d03, 0x0e02, 0x0f11,
     0x10c2, 0x1121, 0x1201, 0x1300, 0x1400, 0x1500, 0x1600, 0x17f0,
-    0x181f, 0x1900, 0x1a1f, 0x1b10, 0x1cd4, 0x1d06, 0x1e42, 0x1f20,
-    0x2044, 0x2101, 0x221c, 0x7000, 0x7100, 0x7200, 0x7300, 0x7400,
-    0xf000, 0xf100, 0xf200, 0xf300, 0xf400, 0xf500, 0x2300,
+    0x181f, 0x1900, 0x1a1f, 0x1b10, 0x1cbe, 0x1d0e, 0x1e42, 0x1f24,
+    0x2008, 0x2101, 0x221c, 0x5400, 0x5400, 0x5400, 0x5400, 0x5400,
+    0x5403, 0x5403, 0x5403, 0x5403, 0x5403, 0x5403, 0x2300,
 };
 static const uint16_t REG_G[47] = {
-    0x0000, 0x0100, 0x023f, 0x031f, 0x0402, 0x0508, 0x0602, 0x0716,
-    0x0816, 0x0900, 0x0a00, 0x0b00, 0x0c0d, 0x0d01, 0x0e04, 0x0f3f,
+    0x0000, 0x0100, 0x023f, 0x033f, 0x0402, 0x0508, 0x0602, 0x0710,
+    0x0810, 0x0900, 0x0a00, 0x0b00, 0x0c08, 0x0d03, 0x0e04, 0x0f11,
     0x10c2, 0x1121, 0x1201, 0x1300, 0x1400, 0x1500, 0x1600, 0x17f0,
-    0x181f, 0x1990, 0x1a1f, 0x1b10, 0x1cd4, 0x1d32, 0x1e4b, 0x1f20,
-    0x204d, 0x2101, 0x221c, 0x7000, 0x7100, 0x7200, 0x7300, 0x7400,
-    0xf000, 0xf100, 0xf200, 0xf300, 0xf400, 0xf500, 0x2300,
+    0x181f, 0x1950, 0x1a1f, 0x1b10, 0x1cbe, 0x1d0e, 0x1e46, 0x1f20,
+    0x2008, 0x2101, 0x221c, 0x5400, 0x5400, 0x5400, 0x5400, 0x5400,
+    0x5403, 0x5403, 0x5403, 0x5403, 0x5403, 0x5403, 0x2300,
 };
 static const uint16_t REG_B[47] = {
-    0x0000, 0x0100, 0x023f, 0x031f, 0x0402, 0x0508, 0x0602, 0x0716,
-    0x0816, 0x0900, 0x0a00, 0x0b00, 0x0c11, 0x0d00, 0x0e04, 0x0f3f,
+    0x0000, 0x0100, 0x023f, 0x033f, 0x0402, 0x0508, 0x0602, 0x0710,
+    0x0810, 0x0900, 0x0a00, 0x0b00, 0x0c08, 0x0d01, 0x0e04, 0x0f11,
     0x10c2, 0x1121, 0x1201, 0x1300, 0x1400, 0x1500, 0x1600, 0x17f0,
-    0x181f, 0x1980, 0x1a1f, 0x1b10, 0x1ccf, 0x1d3a, 0x1e4c, 0x1f20,
-    0x204d, 0x2101, 0x221c, 0x7000, 0x7100, 0x7200, 0x7300, 0x7400,
-    0xf000, 0xf100, 0xf200, 0xf300, 0xf400, 0xf500, 0x2300,
+    0x181f, 0x1900, 0x1a1f, 0x1b10, 0x1cbe, 0x1d0e, 0x1e48, 0x1f20,
+    0x2010, 0x2101, 0x221c, 0x5400, 0x5400, 0x5400, 0x5400, 0x5400,
+    0x5403, 0x5403, 0x5403, 0x5403, 0x5403, 0x5403, 0x2300,
 };
 
 // ---------------------------------------------------------------------------
-// Low level GPIO
+// Low level GPIO (bit-banged init only)
 // ---------------------------------------------------------------------------
-static uint32_t s_rgb_mask[64];   // 6-bit colour -> pin mask
+static uint32_t s_rgb_mask[64];
 
 static inline void gpio_high(uint32_t mask) { GPIO.out_w1ts = mask; }
 static inline void gpio_low (uint32_t mask) { GPIO.out_w1tc = mask; }
@@ -130,8 +115,7 @@ static inline void pulse_clk() {
     GPIO.out_w1tc = M_CLK;
 }
 
-static inline void oe_on()  { if (OE_ACTIVE_LOW) gpio_low(M_OE);  else gpio_high(M_OE);  }
-static inline void oe_off() { if (OE_ACTIVE_LOW) gpio_high(M_OE); else gpio_low(M_OE);   }
+static inline void oe_off() { if (OE_ACTIVE_LOW) gpio_high(M_OE); else gpio_low(M_OE); }
 
 static void build_rgb_mask() {
     for (int v = 0; v < 64; ++v) {
@@ -164,7 +148,6 @@ static void send_vsync() {
     send_latches(3);
 }
 
-// Send one 16-bit word to every chip on both lanes (all RGB pins together).
 static void send_word_all(uint16_t data, uint8_t latches) {
     const int total = CHIPS_PER_ROW * 16;
     gpio_low(RGB_MASK);
@@ -179,7 +162,6 @@ static void send_word_all(uint16_t data, uint8_t latches) {
     gpio_low(RGB_MASK);
 }
 
-// Send three different 16-bit words to the R, G and B lanes.
 static void send_word_rgb(uint16_t r, uint16_t g, uint16_t b, uint8_t latches) {
     const int total = CHIPS_PER_ROW * 16;
     gpio_low(RGB_MASK);
@@ -197,7 +179,6 @@ static void send_word_rgb(uint16_t r, uint16_t g, uint16_t b, uint8_t latches) {
     gpio_low(RGB_MASK);
 }
 
-// One config register word: VSYNC + PRE_ACT + register + lock sequence.
 static void send_config_word(uint8_t idx) {
     send_vsync();
     send_clocks(8);
@@ -214,154 +195,111 @@ static void send_config_word(uint8_t idx) {
 }
 
 // ---------------------------------------------------------------------------
-// Row shift register TC7559KB (A=LCK, B=BK, C=DIN)
-// A single '1' walks through the 64-bit chain.
+// Framebuffer (double buffered: the DMA reads the front, the app draws into
+// the back and calls fb_show(); the swap happens at the next frame start).
 // ---------------------------------------------------------------------------
-static int s_last_row = -1;
+static constexpr int FB_W = 128;
+static constexpr int FB_H = 64;
+static uint8_t g_fb[2][FB_H][FB_W][3];
+static volatile int g_fb_front = 0;
+static volatile bool g_swap_pending = false;
+static volatile uint32_t g_frame_counter = 0;
 
-static void set_row(int row) {
-    if (row == s_last_row) return;
-    gpio_high(M_B);                        // BK / latch high
-    if (row == 0) gpio_high(M_C);          // DIN = 1 on wrap
-    else          gpio_low(M_C);
-    delayMicroseconds(2);
-    gpio_high(M_A);                        // LCK pulse
-    delayMicroseconds(2);
-    gpio_low(M_A);
-    gpio_low(M_B);                         // BK / latch low
-    s_last_row = row;
+static inline uint8_t* fb_back() { return &g_fb[1 - g_fb_front][0][0][0]; }
+static inline void fb_show() { g_swap_pending = true; }
+
+static inline void put_px(uint8_t* fb, int x, int y, int r, int g, int b) {
+    uint8_t* p = &fb[(y * FB_W + x) * 3];
+    p[0] = (uint8_t)r; p[1] = (uint8_t)g; p[2] = (uint8_t)b;
 }
 
-// ---------------------------------------------------------------------------
-// Pixel transfer
-// ---------------------------------------------------------------------------
-static void send_row(const uint8_t* row) {
-    gpio_low(M_LAT);
-    // Walk in the panel's channel-major order: for each channel inside a chip,
-    // send that channel of every chip in the lane. Data layout 1 puts the left
-    // half on RGB2 (R1/G1/B1) and the right half on RGB1 (R0/G0/B0).
-    for (int ch = 0; ch < 16; ++ch) {
-        // 8 chips cover the full 128 columns. Both RGB lanes carry the same
-        // colour (as in DMD_STM32's FM6373/DP3264 path), so a dead lane does
-        // not blank half of the panel.
-        for (int chip = 0; chip < 8; ++chip) {
-            const int pos = chip * 16 + ch;
-            const uint8_t c = row[pos] & 0x07;
-            const uint8_t v = (c << 3) | c;
-            for (int b = 0; b < 16; ++b) {
-                set_rgb(v);
-                pulse_clk();
+// Compact integer HSV -> RGB (h 0..255, s/v 0..255).
+static void hsv_px(uint8_t* fb, int x, int y, uint8_t h, uint8_t s, uint8_t v) {
+    uint8_t region = h >> 5;
+    uint8_t rem = (uint8_t)((h & 31) << 3);
+    uint8_t p = (uint8_t)((v * (255 - s)) >> 8);
+    uint8_t q = (uint8_t)((v * (255 - ((s * rem) >> 8))) >> 8);
+    uint8_t t = (uint8_t)((v * (255 - ((s * (255 - rem)) >> 8))) >> 8);
+    uint8_t r, g, b;
+    switch (region) {
+        case 0: r = v; g = t; b = p; break;
+        case 1: r = q; g = v; b = p; break;
+        case 2: r = p; g = v; b = t; break;
+        case 3: r = p; g = q; b = v; break;
+        case 4: r = t; g = p; b = v; break;
+        default: r = v; g = p; b = q; break;
+    }
+    put_px(fb, x, y, r, g, b);
+}
+
+// Test animation: moving rainbow with a 1px white frame.
+static void draw_demo(uint8_t* fb, uint8_t phase) {
+    for (int y = 0; y < FB_H; ++y) {
+        for (int x = 0; x < FB_W; ++x) {
+            if (x < 1 || x >= FB_W - 1 || y < 1 || y >= FB_H - 1) {
+                put_px(fb, x, y, 255, 255, 255);
+            } else {
+                hsv_px(fb, x, y, (uint8_t)(x * 2 + y + phase * 3), 255, 255);
             }
         }
-        // Latch this channel group.
-        gpio_high(M_LAT);
-        pulse_clk();
-        gpio_low(M_LAT);
     }
 }
 
-
-// ---------------------------------------------------------------- DMA word bits
-enum : uint16_t {
-    W_R0 = 1u << 0, W_G0 = 1u << 1, W_B0 = 1u << 2,
-    W_R1 = 1u << 3, W_G1 = 1u << 4, W_B1 = 1u << 5,
-    W_LAT = 1u << 6, W_OE = 1u << 7,
-    W_A = 1u << 8, W_B = 1u << 9, W_C = 1u << 10,
-};
-
-
-static void make_row(int y, uint8_t* row) {
-    // Test image: 1px red frame + scrolling white text in the middle.
-    static const struct { char c; uint8_t r[7]; } fnt[] = {
-        {'D',{0x1E,0x11,0x11,0x11,0x11,0x11,0x1E}},
-        {'M',{0x11,0x1B,0x15,0x11,0x11,0x11,0x11}},
-        {'A',{0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}},
-        {'F',{0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}},
-        {'6',{0x0E,0x10,0x10,0x1E,0x11,0x11,0x0E}},
-        {'3',{0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}},
-        {'7',{0x1F,0x01,0x02,0x04,0x08,0x08,0x08}},
-        {'1',{0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}},
-        {'2',{0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}},
-        {'8',{0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}},
-        {'X',{0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}},
-        {'4',{0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}},
-        {'T',{0x1F,0x04,0x04,0x04,0x04,0x04,0x04}},
-        {'E',{0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}},
-        {'S',{0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}},
-    };
-    static const char txt[] = "DMA FM6373 128X64 TEST  ";
-    const int tlen = (int)sizeof(txt) - 1;
-    const int cw = 5, gap = 1, sc = 2;
-    const int text_w = tlen * (cw + gap) * sc;
-    const int y0 = (PANEL_H - 7 * sc) / 2;
-    const int off = (int)((millis() / 22) % (PANEL_W + text_w));
-
-    for (int x = 0; x < PANEL_W; ++x) {
-        uint8_t c = 0x00;
-        if (x == 0 || x == PANEL_W - 1 || y == 0 || y == PANEL_H - 1) {
-            c = 0x01;                       // red frame
-        } else {
-            const int tx = x - (PANEL_W - off);
-            if (tx >= 0 && tx < text_w) {
-                const int ci = tx / ((cw + gap) * sc);
-                const int cx = (tx % ((cw + gap) * sc)) / sc;
-                const int cy = (y - y0) / sc;
-                if (ci < tlen && cx < cw && cy >= 0 && cy < 7) {
-                    const char ch = txt[ci];
-                    for (const auto &g : fnt) {
-                        if (g.c == ch) { if (g.r[cy] & (1 << (4 - cx))) c = 0x07; break; }
-                    }
-                }
-            }
-        }
-        row[x] = c;
-    }
-}
-
-static constexpr int RS_DELAY = 26;   // ~2 us at 13 MHz
-static constexpr int DATA_WORDS = 16 * (8 * 16 + 1);
-static constexpr int DISP_WORDS = 240; // ~15 us at 16 MHz
-static constexpr int ROW_WORDS = 4 * RS_DELAY + DATA_WORDS + DISP_WORDS + 4;
+// ---------------------------------------------------------------------------
+// Stream generator
+// ---------------------------------------------------------------------------
+static constexpr size_t BUF_WORDS = 4092;   // two DMA descriptors per buffer
 static uint16_t* row_buf[2] = {nullptr, nullptr};
-static volatile int g_next_row = 2;
+static size_t g_next_off = 0;
 
-static void build_row(uint16_t* out, int y) {
-    uint8_t rowA[PANEL_W], rowB[PANEL_W];
-    make_row(y, rowA);
-    make_row((y + 1) % PANEL_H, rowB);
-    uint16_t* p = out;
+static inline uint16_t gen_word(uint32_t t) {
+    // Keep only the scan/timing part of the captured skeleton.
+    uint16_t w = (uint16_t)(kFrame[t] & W_SCAN_MASK);
 
-    const uint16_t din = (y == 0) ? W_C : 0;
-    for (int i = 0; i < RS_DELAY; ++i) *p++ = W_OE | W_B | din;
-    for (int i = 0; i < RS_DELAY; ++i) *p++ = W_OE | W_B | din | W_A;
-    for (int i = 0; i < RS_DELAY; ++i) *p++ = W_OE | W_B | din;
-    for (int i = 0; i < RS_DELAY; ++i) *p++ = W_OE;
-
-    auto emit_data = [&](uint16_t oebit) {
-        // One 128-bit chain per lane (8 x 16-output chips): send the whole row.
-        for (int ch = 0; ch < 16; ++ch) {
-            for (int chip = 0; chip < 8; ++chip) {
-                const uint16_t cA = rowA[chip * 16 + ch] & 0x07;   // lane RGB1
-                const uint16_t cB = rowB[chip * 16 + ch] & 0x07;   // lane RGB2, +16 rows
-                const uint16_t v = cA | (cB << 3);
-                for (int b = 0; b < 16; ++b) *p++ = v | oebit;
-            }
-            *p++ = W_LAT | oebit;
+    const uint32_t r = t >> 11;              // physical row 0..63
+    if (r < FB_H) {
+        // The scan pipeline shows logical row r on physical row r-1, so shift
+        // the source row by one to align the framebuffer with the panel.
+        const uint32_t rd = (r + 1) & (FB_H - 1);
+        const uint32_t p  = t & 2047;
+        const uint32_t ch = p >> 7;          // 0..15
+        const uint32_t k  = (p >> 4) & 7;    // chip 0..7
+        const uint32_t bp = p & 15;          // shifted bit position (MSB first)
+        const int vb = 10 - (int)bp;         // 11-bit value bit, <0 => zero
+        if (vb >= 0) {
+            // One full 128-pixel row per lane (8 chips x 16 channels).
+            const uint32_t x = (k << 4) + ch;
+            const uint8_t* const base = &g_fb[g_fb_front][0][0][0];
+            const uint8_t* px = base + (rd * FB_W + x) * 3;
+            const uint32_t vr = (uint32_t)px[0] << 3;
+            const uint32_t vg = (uint32_t)px[1] << 3;
+            const uint32_t vbb = (uint32_t)px[2] << 3;
+            if ((vr >> vb) & 1)  w |= W_R0 | W_R1;
+            if ((vg >> vb) & 1)  w |= W_G0 | W_G1;
+            if ((vbb >> vb) & 1) w |= W_B0 | W_B1;
         }
-    };
-    emit_data(W_OE);  // load the row, blanked
-
-    for (int k = 0; k < DISP_WORDS; ++k) *p++ = 0;
-    for (int k = 0; k < 4; ++k) *p++ = W_OE;
+    }
+    return w;
 }
 
+static void fill_buf(uint16_t* dst, void*) {
+    const size_t off = g_next_off;
+    if (off + BUF_WORDS >= (size_t)FRAME_WORDS) {
+        // Frame boundary: apply a pending buffer swap and count the frame.
+        if (g_swap_pending) {
+            g_fb_front ^= 1;
+            g_swap_pending = false;
+        }
+        g_frame_counter++;
+    }
 
-
-static void fill_next_row(uint16_t* buf, void* arg) {
-    (void)arg;
-    int y = g_next_row;
-    g_next_row = (y + 1) % PANEL_H;
-    build_row(buf, y);
+    uint32_t t = (uint32_t)off;
+    for (size_t i = 0; i < BUF_WORDS; ++i) {
+        dst[i] = gen_word(t);
+        if (++t >= (uint32_t)FRAME_WORDS) t = 0;
+    }
+    g_next_off = off + BUF_WORDS;
+    if (g_next_off >= (size_t)FRAME_WORDS) g_next_off -= (size_t)FRAME_WORDS;
 }
 
 void setup() {
@@ -369,8 +307,13 @@ void setup() {
     delay(200);
 
     build_rgb_mask();
+    // Preload both buffers with the first demo frame.
+    draw_demo(&g_fb[0][0][0][0], 0);
+    draw_demo(&g_fb[1][0][0][0], 0);
+    g_fb_front = 0;
 
-    pinMode(PIN_OE, OUTPUT); digitalWrite(PIN_OE, HIGH);
+    pinMode(PIN_OE, OUTPUT);
+    digitalWrite(PIN_OE, HIGH);
     const int pins[] = {
         PIN_R0, PIN_G0, PIN_B0, PIN_R1, PIN_G1, PIN_B1,
         PIN_CLK, PIN_LAT, PIN_A, PIN_B, PIN_C,
@@ -378,21 +321,35 @@ void setup() {
     for (int p : pins) { pinMode(p, OUTPUT); digitalWrite(p, LOW); }
     oe_off();
     delay(10);
+
+    // FM6373 SPWM register init (47 words x 2 passes).
     for (int pass = 0; pass < 2; ++pass)
         for (int i = 0; i < 47; ++i) { send_config_word(i); delay(2); }
 
-    for (int i = 0; i < 2; ++i) {
-        row_buf[i] = (uint16_t*)heap_caps_aligned_alloc(64, ROW_WORDS * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-        if (!row_buf[i]) { Serial.println("row buffer allocation failed"); while (true) delay(1000); }
+    // Seed the row shift register with a single token.
+    gpio_low(M_C);
+    for (int i = 0; i < 64; ++i) {
+        gpio_high(M_B);
+        gpio_high(M_A);
+        delayMicroseconds(2);
+        gpio_low(M_A);
+        gpio_low(M_B);
+        delayMicroseconds(1);
     }
-    build_row(row_buf[0], 0);
-    build_row(row_buf[1], 1);
-    g_next_row = 2;
-    Serial.printf("row buffer %u words x2\n", (unsigned)ROW_WORDS);
 
-    static Bus_Parallel16 bus;
-    Bus_Parallel16::config_t cfg;
-    cfg.bus_freq = 4000000;
+    for (int i = 0; i < 2; ++i) {
+        row_buf[i] = (uint16_t*)heap_caps_aligned_alloc(
+            64, BUF_WORDS * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (!row_buf[i]) {
+            Serial.println("row buffer allocation failed");
+            while (true) delay(1000);
+        }
+    }
+    g_next_off = 0;
+
+    static FM6373Bus bus;
+    FM6373Bus::config_t cfg;
+    cfg.bus_freq = 820000;          // same PCLK as the Pi reference
     cfg.pin_wr = PIN_CLK;
     cfg.pin_rd = -1;
     cfg.pin_rs = -1;
@@ -413,13 +370,18 @@ void setup() {
     bus.config(cfg);
     if (!bus.init()) { Serial.println("LCD_CAM init failed"); while (true) delay(1000); }
 
-    if (!bus.begin_row_engine(row_buf[0], row_buf[1], ROW_WORDS * 2, fill_next_row, nullptr)) {
-        Serial.println("row engine start failed"); while (true) delay(1000);
+    if (!bus.begin_row_engine(row_buf[0], row_buf[1], BUF_WORDS * 2, fill_buf, nullptr)) {
+        Serial.println("row engine start failed");
+        while (true) delay(1000);
     }
-    Serial.println("FM6373 row engine running");
-    WiFi.mode(WIFI_STA);
-    WiFi.begin("iot", "88888888889999999999");
-    Serial.println("wifi begin iot");
+    Serial.println("FM6373 DMA driver running (128x64, 11-bit SPWM)");
 }
 
-void loop() { delay(1000); }
+void loop() {
+    // Draw into the back buffer, then wait for the next frame-start swap.
+    static uint8_t phase = 0;
+    const uint32_t seen = g_frame_counter;
+    draw_demo(fb_back(), phase++);
+    fb_show();
+    while (g_frame_counter == seen) delay(1);
+}
